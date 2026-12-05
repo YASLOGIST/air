@@ -13,9 +13,8 @@ on:
       - package.json
 
 permissions:
-  actions: write
+  actions: read
   contents: write
-  pull-requests: write
 
 concurrency:
   group: kinetic-readme-${{ github.ref }}
@@ -119,37 +118,42 @@ jobs:
       - name: Validate generated assets before publication
         run: node scripts/validate-kinetic-assets.mjs
 
-      # The default bot token does not fire ordinary push/PR workflows.
-      # Explicit dispatch on the exact bot branch supplies the required CI.
-      - name: Create verified publication PR and dispatch quality gate
+      # Generated content has no executable code and lives on an orphan branch.
+      # Never push to protected main, create bot PRs, or bypass required CI.
+      - name: Publish validated artifacts to isolated data branch
         if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          git add -- assets/github-snake*.svg assets/*-gate.json assets/*-latency.json assets/*-refresh.json
-          if git diff --cached --quiet; then
-            echo "No generated asset changes to publish."
-            exit 0
-          fi
-          branch="automation/air-kinetic-readme"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
-          git commit -m "chore(readme): refresh kinetic assets"
-          git fetch origin "$branch" --no-tags || true
-          git push --force-with-lease origin "HEAD:refs/heads/$branch"
-          pr_number="$(gh pr list --base main --head "$branch" --state open --json number --jq '.[0].number // empty')"
-          if [[ -z "$pr_number" ]]; then
-            gh pr create --base main --head "$branch" \
-              --title "chore(readme): verified kinetic asset refresh" \
-              --body "Generated README graphics and telemetry only. Explicit quality workflow dispatch checks the exact bot branch before GitHub auto-merge; never pushes generated files directly to main."
-            pr_number="$(gh pr list --base main --head "$branch" --state open --json number --jq '.[0].number')"
-          fi
-          if [[ -z "$pr_number" ]]; then
-            echo "::error::Failed to locate kinetic publication PR"
+          branch="automation/air-kinetic-assets"
+          temp="$(mktemp -d)"
+          mkdir -p "$temp/output/assets"
+          cp assets/github-snake.svg assets/github-snake-dark.svg \
+            assets/quality-latency.json assets/zero-defect-gate.json \
+            assets/kinetic-refresh.json "$temp/output/assets/"
+
+          git fetch origin "refs/heads/$branch:refs/remotes/origin/$branch" --no-tags
+          git worktree add --detach "$temp/data" "refs/remotes/origin/$branch"
+
+          # Verify the content branch stays asset-only before writing anything.
+          expected="$(printf '%s\n' \
+            assets/github-snake-dark.svg assets/github-snake.svg \
+            assets/kinetic-refresh.json assets/quality-latency.json \
+            assets/zero-defect-gate.json)"
+          actual="$(git -C "$temp/data" ls-tree -r --name-only HEAD)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Unexpected files in content-only branch; publication refused"
             exit 1
           fi
-          gh workflow run quality.yml --ref "$branch"
-          gh pr merge "$pr_number" --auto --squash
+
+          cp "$temp/output/assets/"* "$temp/data/assets/"
+          git -C "$temp/data" add -A -- assets/
+          if git -C "$temp/data" diff --cached --quiet; then
+            echo "Kinetic output unchanged, no content update required."
+            exit 0
+          fi
+          git -C "$temp/data" config user.name "github-actions[bot]"
+          git -C "$temp/data" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$temp/data" commit -m "chore(kinetic): refresh independently validated data"
+          # Fast-forward only: never rewrite branch history or production code.
+          git -C "$temp/data" push origin "HEAD:refs/heads/$branch"
