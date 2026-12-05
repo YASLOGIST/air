@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "labelColor": "0D1117",
+  "cacheSeconds": 3600,
+  "label": "quality latency",
+  "message": "3s",
+  "color": "FF476F",
+  "namedLogo": "githubactions"
+}
