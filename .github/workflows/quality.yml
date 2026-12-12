@@ -22,5 +22,5 @@ jobs:
       - run: npm run build
       - name: Enforce JS and CSS performance budgets
         run: npm run check:bundle
-      - name: Audit production dependencies
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit production and development dependencies
+        run: npm audit --ignore-scripts --audit-level=moderate
