@@ -1,0 +1,66 @@
+name: DUATHEX V2 deep security pilot
+on:
+  pull_request:
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/duathex-deep-pilot.yml'
+      - 'security/duathex-deep/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  history-secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan reachable Git history without network
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --is-shallow-repository)" = false
+          image=ghcr.io/gitleaks/gitleaks@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
+          docker pull "$image"
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 2g --tmpfs /tmp:rw,nosuid,nodev,size=128m --user "$(id -u):$(id -g)" -e HOME=/tmp -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$image" git --redact=100 --no-banner --ignore-gitleaks-allow --exit-code 23 --log-opts="--all" /repo >"$log" 2>&1 || rc=$?
+          case "$rc" in
+            0) echo "PASS: Gitleaks history scan completed; no findings reported." ;;
+            23) echo "REVIEW: Gitleaks reported possible secrets; investigate privately."; exit 1 ;;
+            *) echo "UNKNOWN: Gitleaks failed to complete (exit $rc)."; exit 2 ;;
+          esac
+  npm-vulnerabilities-offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Scan npm lockfile against downloaded public advisory database
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f package-lock.json
+          image=ghcr.io/google/osv-scanner@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde
+          docker pull "$image"
+          db=$(mktemp -d)
+          report=$(mktemp)
+          log=$(mktemp)
+          trap 'rm -rf "$db"; rm -f "$report" "$log"' EXIT
+          mkdir -p "$db/osv-scalibr/npm"
+          curl --fail --silent --show-error --location --max-time 180 --retry 2 https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip -o "$db/osv-scalibr/npm/all.zip"
+          test -s "$db/osv-scalibr/npm/all.zip"
+          chmod -R a+rX "$db"
+          echo "Evidence commit: $(git rev-parse HEAD)"
+          echo "Lockfile SHA256: $(sha256sum package-lock.json | cut -d' ' -f1)"
+          echo "Advisory DB SHA256: $(sha256sum "$db/osv-scalibr/npm/all.zip" | cut -d' ' -f1)"
+          echo "Database retrieved UTC: $(date -u +%FT%TZ)"
+          rc=0
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 3g --tmpfs /tmp:rw,nosuid,nodev,size=256m --user "$(id -u):$(id -g)" -e HOME=/tmp -e OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=/db -v "$db:/db:ro" -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo "$image" scan source --offline --format json -L /repo/package-lock.json >"$report" 2>"$log" || rc=$?
+          python3 -m unittest discover -s security/duathex-deep -p 'test_*.py'
+          python3 security/duathex-deep/osv_summary.py "$report" "$rc"
